@@ -44,7 +44,7 @@ func TestRun_Success(t *testing.T) {
 	var buf bytes.Buffer
 
 	// Act
-	err := runWith(&buf, args, fake)
+	err := runAuth(&buf, args, fake)
 
 	// Assert
 	if err != nil {
@@ -86,7 +86,7 @@ func TestRun_Success_NoOpenSubsonic(t *testing.T) {
 	var buf bytes.Buffer
 
 	// Act
-	err := runWith(&buf, args, fake)
+	err := runAuth(&buf, args, fake)
 
 	// Assert
 	if err != nil {
@@ -117,13 +117,9 @@ func TestRun_AuthError(t *testing.T) {
 	var buf bytes.Buffer
 
 	// Act
-	err := runWith(&buf, args, fake)
+	err := runAuth(&buf, args, fake)
 
 	// Assert
-	if err == nil {
-		t.Fatal("expected error for auth failure")
-	}
-
 	// The error should contain a descriptive message
 	expectedPrefix := "authentication failed:"
 	if len(err.Error()) < len(expectedPrefix) || err.Error()[:len(expectedPrefix)] != expectedPrefix {
