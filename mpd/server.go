@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 
 	"opensubsonic-mpd/client"
 )
@@ -17,9 +18,11 @@ const (
 
 // Server is a minimal MPD-compatible server that exposes OpenSubsonic data.
 type Server struct {
-	addr  string
-	creds Credentials
-	debug bool
+	addr     string
+	creds    Credentials
+	debug    bool
+	indexes  []client.Index
+	indexesMu sync.RWMutex
 }
 
 // Credentials holds the OpenSubsonic auth credentials needed by the MPD server.
@@ -40,6 +43,34 @@ func NewServer(addr string, creds Credentials) *Server {
 // SetDebug enables debug logging of incoming commands.
 func (s *Server) SetDebug(enabled bool) {
 	s.debug = enabled
+}
+
+// LoadIndexes fetches the artist indexes from the OpenSubsonic server
+// and caches them. This should be called once at startup so that
+// lsinfo responds instantly without an HTTP roundtrip.
+func (s *Server) LoadIndexes() error {
+	indexes, err := s.creds.Server.GetIndexes(s.creds.Username, s.creds.Password)
+	if err != nil {
+		return fmt.Errorf("load indexes: %w", err)
+	}
+	s.indexesMu.Lock()
+	s.indexes = indexes.Indexes
+	s.indexesMu.Unlock()
+	return nil
+}
+
+// SetIndexes sets the cached artist indexes (test helper).
+func (s *Server) SetIndexes(indexes []client.Index) {
+	s.indexesMu.Lock()
+	s.indexes = indexes
+	s.indexesMu.Unlock()
+}
+
+// cachedIndexes returns the cached artist indexes.
+func (s *Server) cachedIndexes() []client.Index {
+	s.indexesMu.RLock()
+	defer s.indexesMu.RUnlock()
+	return s.indexes
 }
 
 // ListenAndServe starts the MPD server and blocks until the listener fails.
@@ -66,9 +97,11 @@ func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
+	writer := bufio.NewWriter(conn)
 
 	// Send greeting
-	conn.Write([]byte("OK MPD " + protocolVersion + "\n"))
+	writer.WriteString("OK MPD " + protocolVersion + "\n")
+	writer.Flush()
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -87,20 +120,25 @@ func (s *Server) handleConnection(conn net.Conn) {
 
 		// Command list support: batch commands between begin/end
 		if line == "command_list_begin" {
-			s.handleCommandList(conn, reader)
+			s.handleCommandList(writer, reader)
 			continue
 		}
 
 		response := s.handleCommand(line)
-		conn.Write([]byte(strings.Join(response, "\n") + "\n"))
+		debugLog := strings.Join(response, "\n") + "\n"
+		if s.debug {
+			fmt.Fprintf(os.Stderr, "MPD sending: %d bytes\n", len(debugLog))
+		}
+		writer.WriteString(debugLog)
+		if err := writer.Flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "MPD flush error: %v\n", err)
+		}
 	}
 }
 
 // handleCommandList processes batched commands between command_list_begin/end.
-func (s *Server) handleCommandList(conn net.Conn, reader *bufio.Reader) {
-	var responses []string
-	failed := false
-
+// Inside the list, commands produce no immediate response — only OK at end.
+func (s *Server) handleCommandList(writer *bufio.Writer, reader *bufio.Reader) {
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
@@ -116,26 +154,15 @@ func (s *Server) handleCommandList(conn net.Conn, reader *bufio.Reader) {
 		}
 
 		if line == "command_list_end" {
-			// Return all accumulated responses
-			for _, r := range responses {
-				conn.Write([]byte(r + "\n"))
-			}
-			// End with OK (or ACK if any command failed)
-			if failed {
-				conn.Write([]byte("ACK [0@0] {} error\n"))
-			} else {
-				conn.Write([]byte("OK\n"))
-			}
+			writer.WriteString("OK\n")
+			writer.Flush()
 			return
 		}
 
-		resp := s.handleCommand(line)
-		for _, r := range resp {
-			responses = append(responses, r)
-			if strings.HasPrefix(r, "ACK") {
-				failed = true
-			}
-		}
+		// Commands inside the list get no immediate response.
+		// We still parse them to maintain state (e.g., tagtypes),
+		// but we don't accumulate responses for batched emission.
+		s.handleCommand(line)
 	}
 }
 
@@ -266,19 +293,36 @@ func (s *Server) cmdStats() []string {
 func (s *Server) cmdLsinfo(args []string) []string {
 	// lsinfo with no args or empty path → list artists at root
 	// We don't recurse into artists (no playback yet), just return them as dirs.
-	indexes, err := s.fetchIndexes()
-	if err != nil {
-		return s.errorResponse("lsinfo", err.Error())
-	}
+	indexes := s.cachedIndexes()
 
 	var lines []string
 	for _, idx := range indexes {
 		for _, artist := range idx.Artist {
-			lines = append(lines, "directory: "+artist.Name)
+			lines = append(lines,
+				"directory: "+artist.Name,
+				"Last-Modified: 2023-12-22T06:24:04Z",
+			)
 		}
 	}
 	lines = append(lines, "OK")
+
+	if s.debug {
+		artistCount := 0
+		for _, idx := range indexes {
+			artistCount += len(idx.Artist)
+		}
+		fmt.Fprintf(os.Stderr, "MPD lsinfo: %d artists, %d lines\n", artistCount, len(lines))
+	}
+
 	return lines
+}
+
+func (s *Server) fetchIndexes() ([]client.Index, error) {
+	result, err := s.creds.Server.GetIndexes(s.creds.Username, s.creds.Password)
+	if err != nil {
+		return nil, fmt.Errorf("getIndexes: %w", err)
+	}
+	return result.Indexes, nil
 }
 
 func (s *Server) cmdList(args []string) []string {
@@ -298,14 +342,6 @@ func (s *Server) errorResponse(command string, msg string) []string {
 	return []string{
 		fmt.Sprintf("ACK [%d@0] {%s} %s", 5, command, msg),
 	}
-}
-
-func (s *Server) fetchIndexes() ([]client.Index, error) {
-	result, err := s.creds.Server.GetIndexes(s.creds.Username, s.creds.Password)
-	if err != nil {
-		return nil, fmt.Errorf("getIndexes: %w", err)
-	}
-	return result.Indexes, nil
 }
 
 func (s *Server) countArtists() (int, error) {

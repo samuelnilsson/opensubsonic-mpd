@@ -63,6 +63,12 @@ func runMPD(w io.Writer, args RunArgs) error {
 		Server:   client.New(args.ServerURL),
 	})
 	srv.SetDebug(args.Debug)
+
+	// Pre-fetch indexes so lsinfo responds instantly.
+	if err := srv.LoadIndexes(); err != nil {
+		return fmt.Errorf("loading artist indexes: %w", err)
+	}
+
 	if err := srv.ListenAndServe(); err != nil {
 		return fmt.Errorf("mpd server: %w", err)
 	}

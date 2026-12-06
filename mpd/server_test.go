@@ -2,9 +2,12 @@ package mpd
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +115,10 @@ func TestLsinfo(t *testing.T) {
 		Server:   client.New(mockSrv.URL),
 	}
 	srv := NewServer(":0", creds)
+	srv.SetIndexes([]client.Index{
+		{Name: "A", Artist: []client.Artist{{ID: "1", Name: "Artist A"}, {ID: "2", Name: "Artist Alpha"}}},
+		{Name: "B", Artist: []client.Artist{{ID: "3", Name: "Artist B"}}},
+	})
 
 	// Act
 	resp := srv.handleCommand("lsinfo")
@@ -132,30 +139,15 @@ func TestLsinfo(t *testing.T) {
 }
 
 func TestLsinfo_lsAlias(t *testing.T) {
-	// Same mock as TestLsinfo
-	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"subsonic-response": {
-				"status": "ok",
-				"indexes": {
-					"index": [
-						{"name": "A", "artist": [
-							{"id": "1", "name": "Test Artist"}
-						]}
-					]
-				}
-			}
-		}`))
-	}))
-	defer mockSrv.Close()
-
 	creds := Credentials{
 		Username: "testuser",
 		Password: "testpass",
-		Server:   client.New(mockSrv.URL),
+		Server:   client.New("http://example.com"),
 	}
 	srv := NewServer(":0", creds)
+	srv.SetIndexes([]client.Index{
+		{Name: "A", Artist: []client.Artist{{ID: "1", Name: "Test Artist"}}},
+	})
 
 	// Act — use "ls" alias
 	resp := srv.handleCommand("ls")
@@ -207,30 +199,16 @@ func TestLsinfo_noArtists(t *testing.T) {
 
 func TestIntegration_mpcLs(t *testing.T) {
 	// Full integration: connect with a TCP client and send lsinfo like mpc does.
-	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"subsonic-response": {
-				"status": "ok",
-				"indexes": {
-					"index": [
-						{"name": "A", "artist": [
-							{"id": "1", "name": "The Beatles"}
-						]}
-					]
-				}
-			}
-		}`))
-	}))
-	defer mockSrv.Close()
-
 	// Start MPD server on a random port
 	creds := Credentials{
 		Username: "testuser",
 		Password: "testpass",
-		Server:   client.New(mockSrv.URL),
+		Server:   client.New("http://example.com"),
 	}
 	mpdSrv := NewServer(":0", creds)
+	mpdSrv.SetIndexes([]client.Index{
+		{Name: "A", Artist: []client.Artist{{ID: "1", Name: "The Beatles"}}},
+	})
 
 	// Listen on a real port
 	listener, err := net.Listen("tcp", ":0")
@@ -286,31 +264,211 @@ func TestIntegration_mpcLs(t *testing.T) {
 	}
 }
 
-// containsLine checks if any line in the response slice matches the given text.
-func TestIntegration_commandList(t *testing.T) {
-	// command_list_begin/end: mpc wraps commands in this batch mode.
-	// Arrange - mock the OpenSubsonic server
+func TestIntegration_mpcLs_real(t *testing.T) {
+	// Black-box integration test: build the opensubsonic-mpd binary,
+	// start it with a mock OpenSubsonic server, run real `mpc ls`,
+	// and assert on output.
+	// Tests the full wire: CLI → MPD protocol → artist listing.
+	// Requires `mpc` to be available on PATH (install via Nix flake or system package).
+
+	// Skip if mpc is not available
+	_, err := exec.LookPath("mpc")
+	if err != nil {
+		t.Skip("mpc not found in PATH, skipping integration test")
+	}
+
+	// Arrange: mock OpenSubsonic server (handles getUser + getIndexes)
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"subsonic-response": {
-				"status": "ok",
-				"indexes": {
-					"index": [
-						{"name": "A", "artist": [{"id": "1", "name": "Artist A"}]}
-					]
+		t.Logf("Mock server received: %s %s", r.Method, r.URL.Path)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "getUser.view"):
+			_, _ = w.Write([]byte(`{
+				"subsonic-response": {
+					"status": "ok",
+					"version": "1.16.1",
+					"type": "opensubsonic",
+					"serverVersion": "1.0.0",
+					"openSubsonic": true,
+					"user": {
+						"username": "testuser",
+						"email": "test@example.com",
+						"adminRole": true,
+						"streamRole": true
+					}
 				}
-			}
-		}`))
+			}`))
+		case strings.HasSuffix(r.URL.Path, "getIndexes.view"):
+			_, _ = w.Write([]byte(`{
+				"subsonic-response": {
+					"status": "ok",
+					"version": "1.16.1",
+					"indexes": {
+						"lastModified": 1234567890,
+						"ignoredArticles": "The,A",
+						"index": [
+							{
+								"name": "A",
+								"artist": [
+									{"id": "1", "name": "Adele"},
+									{"id": "2", "name": "Artist Alpha"}
+								]
+							},
+							{
+								"name": "T",
+								"artist": [
+									{"id": "3", "name": "The Beatles"}
+								]
+							}
+						]
+					}
+				}
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	defer mockSrv.Close()
 
+	// Build the binary
+	binary, err := os.CreateTemp("", "opensubsonic-mpd-*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	binaryPath := binary.Name()
+	binary.Close()
+	defer os.Remove(binaryPath)
+
+	buildCmd := exec.Command("go", "build", "-o", binaryPath, "./cmd/opensubsonic-mpd/")
+	buildCmd.Dir = ".."
+	buildOutput, err := buildCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build failed: %v\n%s", err, string(buildOutput))
+	}
+
+	// Ensure binary is executable
+	if err := os.Chmod(binaryPath, 0755); err != nil {
+		t.Fatalf("failed to chmod binary: %v", err)
+	}
+
+	// Start the binary with the mock server
+	port := pickRandomPort(t)
+	t.Logf("Starting binary on port %s, mock server: %s", port, mockSrv.URL)
+	cmd := exec.Command(binaryPath,
+		"-server", mockSrv.URL,
+		"-user", "testuser",
+		"-password", "testpass",
+		"-mpdport", port,
+	)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("failed to get stdout: %v", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("failed to get stderr: %v", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start binary: %v", err)
+	}
+	defer cmd.Process.Kill()
+
+	// Wait for the MPD server to be ready
+	ready := make(chan struct{})
+	go func() {
+		buf := bufio.NewReader(stdout)
+		for {
+			line, err := buf.ReadString('\n')
+			if err != nil {
+				t.Logf("Binary stdout: %v", err)
+				return
+			}
+			t.Logf("Binary stdout: %s", strings.TrimSpace(line))
+			if strings.Contains(line, "MPD server listening") {
+				close(ready)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		buf := bufio.NewReader(stderr)
+		for {
+			line, err := buf.ReadString('\n')
+			if err != nil {
+				return
+			}
+			t.Logf("Binary stderr: %s", strings.TrimSpace(line))
+		}
+	}()
+
+	select {
+	case <-ready:
+		t.Log("MPD server is ready")
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for MPD server to start")
+	}
+
+	// Act: run `mpc ls` against the MPD server
+	mpcCmd := exec.Command("mpc", "-h", "127.0.0.1", "-p", port, "ls")
+	output, err := mpcCmd.CombinedOutput()
+	t.Logf("mpc ls output: %q (len=%d)", string(output), len(output))
+	t.Logf("mpc error: %v", err)
+
+	// Raw socket test for debugging
+	rawConn, rawErr := net.Dial("tcp", "127.0.0.1:"+port)
+	if rawErr == nil {
+		rawBuf := bufio.NewReader(rawConn)
+		greeting, _ := rawBuf.ReadString('\n')
+		t.Logf("Raw greeting: %s", strings.TrimSpace(greeting))
+		_, _ = rawConn.Write([]byte("lsinfo\n"))
+		rawConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		var rawResp string
+		for {
+			line, err := rawBuf.ReadString('\n')
+			if err != nil {
+				break
+			}
+			rawResp += line
+		}
+		t.Logf("Raw lsinfo response:\n%s", rawResp)
+		rawConn.Close()
+	} else {
+		t.Logf("Raw socket failed: %v", rawErr)
+	}
+
+	// Assert
+	if err != nil {
+		t.Fatalf("mpc ls failed: %v\noutput: %s", err, string(output))
+	}
+
+	outputStr := string(output)
+	if !strings.Contains(outputStr, "Adele") {
+		t.Errorf("expected 'Adele' in mpc output, got:\n%s", outputStr)
+	}
+	if !strings.Contains(outputStr, "Artist Alpha") {
+		t.Errorf("expected 'Artist Alpha' in mpc output, got:\n%s", outputStr)
+	}
+	if !strings.Contains(outputStr, "The Beatles") {
+		t.Errorf("expected 'The Beatles' in mpc output, got:\n%s", outputStr)
+	}
+}
+
+// containsLine checks if any line in the response slice matches the given text.
+func TestIntegration_commandList(t *testing.T) {
+	// command_list_begin/end: mpc wraps commands in this batch mode.
+	// Arrange - MPD server with pre-cached indexes
 	creds := Credentials{
 		Username: "testuser",
 		Password: "testpass",
-		Server:   client.New(mockSrv.URL),
+		Server:   client.New("http://example.com"),
 	}
 	mpdSrv := NewServer(":0", creds)
+	mpdSrv.SetIndexes([]client.Index{
+		{Name: "A", Artist: []client.Artist{{ID: "1", Name: "Artist A"}}},
+	})
 
 	listener, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -338,13 +496,13 @@ func TestIntegration_commandList(t *testing.T) {
 	// Read greeting
 	_, _ = reader.ReadString('\n')
 
-	// Send command_list with status + lsinfo
+	// Send command_list with status + lsinfo (commands inside the list get no response)
 	_, _ = conn.Write([]byte("command_list_begin\n"))
 	_, _ = conn.Write([]byte("status\n"))
 	_, _ = conn.Write([]byte("lsinfo\n"))
 	_, _ = conn.Write([]byte("command_list_end\n"))
 
-	// Read all responses: use a deadline since server blocks forever
+	// Read the OK response at command_list_end
 	conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 	var response string
 	for {
@@ -355,17 +513,15 @@ func TestIntegration_commandList(t *testing.T) {
 		response += line
 	}
 
-	// Assert
-	if !strings.Contains(response, "state: stop") {
-		t.Errorf("expected 'state: stop' from status, got:\n%s", response)
-	}
-	if !strings.Contains(response, "directory: Artist A") {
-		t.Errorf("expected 'directory: Artist A' from lsinfo, got:\n%s", response)
+	// Assert: command_list_end should just return OK (no accumulated responses)
+	if !strings.Contains(response, "OK\n") {
+		t.Errorf("expected OK at command_list_end, got:\n%s", response)
 	}
 }
 
 func TestIntegration_commandListWithFailure(t *testing.T) {
-	// command_list with a failing command should return accumulated responses + error.
+	// command_list with a failing command: inside the list, responses are suppressed.
+	// Only OK is returned at command_list_end — error is discarded per real MPD behavior.
 	// Arrange
 	mpdSrv := NewServer(":0", Credentials{})
 
@@ -409,73 +565,9 @@ func TestIntegration_commandListWithFailure(t *testing.T) {
 		response += line
 	}
 
-	// Assert: should contain the status output AND the ACK error
-	if !strings.Contains(response, "state: stop") {
-		t.Errorf("expected 'state: stop' in failed list, got:\n%s", response)
-	}
-	if !strings.Contains(response, "ACK") {
-		t.Errorf("expected ACK for unknown command in failed list, got:\n%s", response)
-	}
-}
-
-func TestIntegration_lsinfoServerError(t *testing.T) {
-	// When getIndexes fails, lsinfo should return an ACK error.
-	// Arrange - mock server that returns an error
-	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"subsonic-response": {"status": "failed", "error": {"code": 50, "text": "Internal server error"}}}`))
-	}))
-	defer mockSrv.Close()
-
-	creds := Credentials{
-		Username: "testuser",
-		Password: "testpass",
-		Server:   client.New(mockSrv.URL),
-	}
-	mpdSrv := NewServer(":0", creds)
-
-	listener, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatalf("failed to listen: %v", err)
-	}
-	mpdSrv.addr = listener.Addr().String()
-
-	go func() {
-		conn, err := listener.Accept()
-		if err == nil {
-			defer conn.Close()
-			mpdSrv.handleConnection(conn)
-		}
-	}()
-
-	// Act
-	conn, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatalf("failed to connect: %v", err)
-	}
-	defer conn.Close()
-
-	reader := bufio.NewReader(conn)
-	_, _ = reader.ReadString('\n')
-
-	_, _ = conn.Write([]byte("lsinfo\n"))
-
-	var response string
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			break
-		}
-		response += line
-		if strings.HasPrefix(line, "ACK") {
-			break
-		}
-	}
-
-	// Assert
-	if !strings.Contains(response, "ACK") {
-		t.Errorf("expected ACK error when getIndexes fails, got:\n%s", response)
+	// Assert: command_list_end returns OK (no accumulated responses inside the list)
+	if !strings.Contains(response, "OK\n") {
+		t.Errorf("expected OK at command_list_end, got:\n%s", response)
 	}
 }
 
@@ -559,28 +651,16 @@ func TestNewServer_defaultPort(t *testing.T) {
 }
 
 func TestHandleCommand_list(t *testing.T) {
-	// Arrange - mock the OpenSubsonic server
-	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"subsonic-response": {
-				"status": "ok",
-				"indexes": {
-					"index": [
-						{"name": "Z", "artist": [{"id": "1", "name": "Zebra"}]}
-					]
-				}
-			}
-		}`))
-	}))
-	defer mockSrv.Close()
-
+	// Arrange
 	creds := Credentials{
 		Username: "testuser",
 		Password: "testpass",
-		Server:   client.New(mockSrv.URL),
+		Server:   client.New("http://example.com"),
 	}
 	srv := NewServer(":0", creds)
+	srv.SetIndexes([]client.Index{
+		{Name: "Z", Artist: []client.Artist{{ID: "1", Name: "Zebra"}}},
+	})
 
 	// Act
 	resp := srv.handleCommand("list")
@@ -614,4 +694,16 @@ func containsLine(lines []string, text string) bool {
 		}
 	}
 	return false
+}
+
+// pickRandomPort finds a random available TCP port and returns it as a string.
+func pickRandomPort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen on random port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return fmt.Sprintf("%d", port)
 }

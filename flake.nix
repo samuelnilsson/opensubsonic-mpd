@@ -57,6 +57,8 @@
               go
               # libmpv development headers (required by the project)
               mpv
+              # mpc for integration tests (installed by nix-build or nix develop)
+              mpc
             ];
           };
         }
