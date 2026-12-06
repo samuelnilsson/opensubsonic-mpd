@@ -18,10 +18,10 @@ const (
 
 // Server is a minimal MPD-compatible server that exposes OpenSubsonic data.
 type Server struct {
-	addr     string
-	creds    Credentials
-	debug    bool
-	indexes  []client.Index
+	addr      string
+	creds     Credentials
+	debug     bool
+	indexes   []client.Index
 	indexesMu sync.RWMutex
 }
 

@@ -3,6 +3,7 @@ package mpd
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -196,74 +197,6 @@ func TestLsinfo_noArtists(t *testing.T) {
 		}
 	}
 }
-
-func TestIntegration_mpcLs(t *testing.T) {
-	// Full integration: connect with a TCP client and send lsinfo like mpc does.
-	// Start MPD server on a random port
-	creds := Credentials{
-		Username: "testuser",
-		Password: "testpass",
-		Server:   client.New("http://example.com"),
-	}
-	mpdSrv := NewServer(":0", creds)
-	mpdSrv.SetIndexes([]client.Index{
-		{Name: "A", Artist: []client.Artist{{ID: "1", Name: "The Beatles"}}},
-	})
-
-	// Listen on a real port
-	listener, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatalf("failed to listen: %v", err)
-	}
-	mpdSrv.addr = listener.Addr().String()
-
-	go func() {
-		conn, err := listener.Accept()
-		if err == nil {
-			defer conn.Close()
-			mpdSrv.handleConnection(conn)
-		}
-	}()
-
-	// Act: connect as an MPD client
-	conn, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatalf("failed to connect: %v", err)
-	}
-	defer conn.Close()
-
-	reader := bufio.NewReader(conn)
-
-	// Read greeting
-	greeting, _ := reader.ReadString('\n')
-	if !strings.Contains(greeting, "OK MPD") {
-		t.Errorf("expected MPD greeting, got: %s", greeting)
-	}
-
-	// Send lsinfo command
-	_, _ = conn.Write([]byte("lsinfo\n"))
-
-	// Read responses: use a deadline to avoid blocking forever
-	// since the server keeps waiting for more commands
-	conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	var response string
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			break
-		}
-		response += line
-	}
-
-	// Assert
-	if !strings.Contains(response, "directory: The Beatles") {
-		t.Errorf("expected 'directory: The Beatles' in response, got:\n%s", response)
-	}
-	if !strings.Contains(response, "OK\n") {
-		t.Errorf("expected 'OK' in response, got:\n%s", response)
-	}
-}
-
 func TestIntegration_mpcLs_real(t *testing.T) {
 	// Black-box integration test: build the opensubsonic-mpd binary,
 	// start it with a mock OpenSubsonic server, run real `mpc ls`,
@@ -457,117 +390,116 @@ func TestIntegration_mpcLs_real(t *testing.T) {
 }
 
 // containsLine checks if any line in the response slice matches the given text.
-func TestIntegration_commandList(t *testing.T) {
-	// command_list_begin/end: mpc wraps commands in this batch mode.
-	// Arrange - MPD server with pre-cached indexes
-	creds := Credentials{
-		Username: "testuser",
-		Password: "testpass",
-		Server:   client.New("http://example.com"),
-	}
-	mpdSrv := NewServer(":0", creds)
-	mpdSrv.SetIndexes([]client.Index{
-		{Name: "A", Artist: []client.Artist{{ID: "1", Name: "Artist A"}}},
-	})
 
-	listener, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatalf("failed to listen: %v", err)
-	}
-	mpdSrv.addr = listener.Addr().String()
+// pipeRW is a simple in-memory net.Conn for testing.
+type pipeRW struct {
+	writeBuf strings.Builder
+	readIdx  int
+	readData string
+	closed   bool
+	local    net.Addr
+}
 
+func (p *pipeRW) Read(b []byte) (int, error) {
+	if p.readIdx >= len(p.readData) {
+		return 0, io.EOF
+	}
+	n := copy(b, p.readData[p.readIdx:])
+	p.readIdx += n
+	return n, nil
+}
+
+func (p *pipeRW) Write(b []byte) (int, error) {
+	if p.closed {
+		return 0, io.ErrClosedPipe
+	}
+	p.writeBuf.Write(b)
+	return len(b), nil
+}
+
+func (p *pipeRW) Close() error {
+	p.closed = true
+	return nil
+}
+
+func (p *pipeRW) Written() string {
+	return p.writeBuf.String()
+}
+
+func (p *pipeRW) Feed(s string) {
+	p.readData += s
+}
+
+func (p *pipeRW) LocalAddr() net.Addr              { return p.local }
+func (p *pipeRW) RemoteAddr() net.Addr             { return p.local }
+func (p *pipeRW) SetDeadline(time.Time) error      { return nil }
+func (p *pipeRW) SetReadDeadline(time.Time) error  { return nil }
+func (p *pipeRW) SetWriteDeadline(time.Time) error { return nil }
+
+func TestHandleCommandList_basic(t *testing.T) {
+	// Test that command_list_begin/end produces OK with no intermediate responses.
+	// Arrange
+	srv := NewServer(":0", Credentials{})
+	p := &pipeRW{}
+
+	// Act
 	go func() {
-		conn, err := listener.Accept()
-		if err == nil {
-			defer conn.Close()
-			mpdSrv.handleConnection(conn)
-		}
+		p.Feed("command_list_begin\nstatus\nlsinfo\ncommand_list_end\n")
+		srv.handleConnection(p)
 	}()
 
-	// Act: connect and send a command list
-	conn, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatalf("failed to connect: %v", err)
+	// Give the goroutine time to process
+	time.Sleep(100 * time.Millisecond)
+
+	// Assert: only OK, no intermediate responses
+	written := p.Written()
+	if !strings.Contains(written, "OK\n") {
+		t.Errorf("expected OK, got: %s", written)
 	}
-	defer conn.Close()
-
-	reader := bufio.NewReader(conn)
-
-	// Read greeting
-	_, _ = reader.ReadString('\n')
-
-	// Send command_list with status + lsinfo (commands inside the list get no response)
-	_, _ = conn.Write([]byte("command_list_begin\n"))
-	_, _ = conn.Write([]byte("status\n"))
-	_, _ = conn.Write([]byte("lsinfo\n"))
-	_, _ = conn.Write([]byte("command_list_end\n"))
-
-	// Read the OK response at command_list_end
-	conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	var response string
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			break
+	lines := strings.Split(strings.TrimSpace(written), "\n")
+	// Filter out the greeting (OK MPD ...) and any non-OK lines
+	var okCount int
+	for _, line := range lines {
+		if line == "OK" {
+			okCount++
 		}
-		response += line
 	}
-
-	// Assert: command_list_end should just return OK (no accumulated responses)
-	if !strings.Contains(response, "OK\n") {
-		t.Errorf("expected OK at command_list_end, got:\n%s", response)
+	if okCount != 1 {
+		t.Errorf("expected exactly 1 OK line, got %d in:\n%s", okCount, written)
 	}
 }
 
-func TestIntegration_commandListWithFailure(t *testing.T) {
-	// command_list with a failing command: inside the list, responses are suppressed.
-	// Only OK is returned at command_list_end — error is discarded per real MPD behavior.
+func TestHandleCommandList_withError(t *testing.T) {
+	// Test that command_list with a failing command suppresses the error
+	// and still returns OK at command_list_end (per real MPD behavior).
 	// Arrange
-	mpdSrv := NewServer(":0", Credentials{})
-
-	listener, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatalf("failed to listen: %v", err)
-	}
-	mpdSrv.addr = listener.Addr().String()
-
-	go func() {
-		conn, err := listener.Accept()
-		if err == nil {
-			defer conn.Close()
-			mpdSrv.handleConnection(conn)
-		}
-	}()
+	srv := NewServer(":0", Credentials{})
+	p := &pipeRW{}
 
 	// Act
-	conn, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatalf("failed to connect: %v", err)
+	go func() {
+		p.Feed("command_list_begin\nstatus\nfoobar\ncommand_list_end\n")
+		srv.handleConnection(p)
+	}()
+
+	// Give the goroutine time to process
+	time.Sleep(100 * time.Millisecond)
+
+	// Assert: OK is still returned despite the failing command
+	// (error is suppressed inside command list)
+	written := p.Written()
+	if !strings.Contains(written, "OK\n") {
+		t.Errorf("expected OK (error suppressed), got: %s", written)
 	}
-	defer conn.Close()
-
-	reader := bufio.NewReader(conn)
-	_, _ = reader.ReadString('\n')
-
-	// status (OK) followed by unknown command (ACK) inside command list
-	_, _ = conn.Write([]byte("command_list_begin\n"))
-	_, _ = conn.Write([]byte("status\n"))
-	_, _ = conn.Write([]byte("foobar\n"))
-	_, _ = conn.Write([]byte("command_list_end\n"))
-
-	conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	var response string
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			break
+	lines := strings.Split(strings.TrimSpace(written), "\n")
+	var okCount int
+	for _, line := range lines {
+		if line == "OK" {
+			okCount++
 		}
-		response += line
 	}
-
-	// Assert: command_list_end returns OK (no accumulated responses inside the list)
-	if !strings.Contains(response, "OK\n") {
-		t.Errorf("expected OK at command_list_end, got:\n%s", response)
+	if okCount != 1 {
+		t.Errorf("expected exactly 1 OK line (error suppressed), got %d in:\n%s", okCount, written)
 	}
 }
 
