@@ -11,6 +11,7 @@ type Flags struct {
 	ServerURL string
 	Username  string
 	Password  string
+	MPDPort   string
 }
 
 // parseFlags parses the command-line flags.
@@ -21,6 +22,7 @@ func parseFlags(args []string) (*Flags, bool, error) {
 	serverURL := fs.String("server", "", "OpenSubsonic server URL (e.g. http://localhost:4040)")
 	username := fs.String("user", "", "Username for authentication")
 	password := fs.String("password", "", "Password for authentication")
+	mpdPort := fs.String("mpdport", "6600", "MPD server listen port (default 6600)")
 	showHelp := fs.Bool("h", false, "show help and exit")
 	longHelp := fs.Bool("help", false, "show help and exit")
 
@@ -40,6 +42,7 @@ Options:
   -server URL     OpenSubsonic server URL (required, e.g. http://localhost:4040)
   -user NAME      Username for authentication (required)
   -password PASS  Password for authentication (required)
+  -mpdport PORT   MPD server listen port (default 6600)
   -h, --help      show this help message
 
 `)
@@ -51,6 +54,7 @@ Options:
 		ServerURL: *serverURL,
 		Username:  *username,
 		Password:  *password,
+		MPDPort:   *mpdPort,
 	}, false, nil
 }
 
