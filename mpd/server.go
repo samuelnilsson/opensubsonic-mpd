@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"net"
-	"os"
 	"strings"
 	"sync"
 
@@ -20,7 +19,6 @@ const (
 type Server struct {
 	addr      string
 	creds     Credentials
-	debug     bool
 	indexes   []client.Index
 	indexesMu sync.RWMutex
 }
@@ -38,11 +36,6 @@ func NewServer(addr string, creds Credentials) *Server {
 		addr = ":" + defaultPort
 	}
 	return &Server{addr: addr, creds: creds}
-}
-
-// SetDebug enables debug logging of incoming commands.
-func (s *Server) SetDebug(enabled bool) {
-	s.debug = enabled
 }
 
 // LoadIndexes fetches the artist indexes from the OpenSubsonic server
@@ -114,10 +107,6 @@ func (s *Server) handleConnection(conn net.Conn) {
 			continue
 		}
 
-		if s.debug {
-			fmt.Fprintf(os.Stderr, "MPD recv: %s\n", line)
-		}
-
 		// Command list support: batch commands between begin/end
 		if line == "command_list_begin" {
 			s.handleCommandList(writer, reader)
@@ -126,12 +115,9 @@ func (s *Server) handleConnection(conn net.Conn) {
 
 		response := s.handleCommand(line)
 		debugLog := strings.Join(response, "\n") + "\n"
-		if s.debug {
-			fmt.Fprintf(os.Stderr, "MPD sending: %d bytes\n", len(debugLog))
-		}
 		writer.WriteString(debugLog)
 		if err := writer.Flush(); err != nil {
-			fmt.Fprintf(os.Stderr, "MPD flush error: %v\n", err)
+			return
 		}
 	}
 }
@@ -147,10 +133,6 @@ func (s *Server) handleCommandList(writer *bufio.Writer, reader *bufio.Reader) {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
-		}
-
-		if s.debug {
-			fmt.Fprintf(os.Stderr, "MPD recv: %s\n", line)
 		}
 
 		if line == "command_list_end" {
@@ -306,23 +288,7 @@ func (s *Server) cmdLsinfo(args []string) []string {
 	}
 	lines = append(lines, "OK")
 
-	if s.debug {
-		artistCount := 0
-		for _, idx := range indexes {
-			artistCount += len(idx.Artist)
-		}
-		fmt.Fprintf(os.Stderr, "MPD lsinfo: %d artists, %d lines\n", artistCount, len(lines))
-	}
-
 	return lines
-}
-
-func (s *Server) fetchIndexes() ([]client.Index, error) {
-	result, err := s.creds.Server.GetIndexes(s.creds.Username, s.creds.Password)
-	if err != nil {
-		return nil, fmt.Errorf("getIndexes: %w", err)
-	}
-	return result.Indexes, nil
 }
 
 func (s *Server) cmdList(args []string) []string {
@@ -345,13 +311,7 @@ func (s *Server) errorResponse(command string, msg string) []string {
 }
 
 func (s *Server) countArtists() (int, error) {
-	if s.creds.Server == nil {
-		return 0, nil
-	}
-	indexes, err := s.fetchIndexes()
-	if err != nil {
-		return 0, err
-	}
+	indexes := s.cachedIndexes()
 	count := 0
 	for _, idx := range indexes {
 		count += len(idx.Artist)

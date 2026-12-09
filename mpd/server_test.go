@@ -572,16 +572,6 @@ func TestHandleCommand_currentsong(t *testing.T) {
 	}
 }
 
-func TestServer_SetDebug(t *testing.T) {
-	// Arrange
-	srv := NewServer(":0", Credentials{})
-
-	// Act
-	srv.SetDebug(true)
-
-	// Assert - no panic means it worked (debug output goes to stderr, hard to assert)
-}
-
 func TestNewServer_defaultPort(t *testing.T) {
 	// Arrange & Act
 	srv := NewServer("", Credentials{})

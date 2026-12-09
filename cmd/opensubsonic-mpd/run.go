@@ -15,7 +15,6 @@ type RunArgs struct {
 	Username  string
 	Password  string
 	MPDPort   string
-	Debug     bool
 }
 
 // Runner abstracts the client dependency so it can be mocked in tests.
@@ -62,7 +61,6 @@ func runMPD(w io.Writer, args RunArgs) error {
 		Password: args.Password,
 		Server:   client.New(args.ServerURL),
 	})
-	srv.SetDebug(args.Debug)
 
 	// Pre-fetch indexes so lsinfo responds instantly.
 	if err := srv.LoadIndexes(); err != nil {
