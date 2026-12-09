@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -393,6 +394,7 @@ func TestIntegration_mpcLs_real(t *testing.T) {
 
 // pipeRW is a simple in-memory net.Conn for testing.
 type pipeRW struct {
+	mu       sync.Mutex
 	writeBuf strings.Builder
 	readIdx  int
 	readData string
@@ -401,6 +403,8 @@ type pipeRW struct {
 }
 
 func (p *pipeRW) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.readIdx >= len(p.readData) {
 		return 0, io.EOF
 	}
@@ -410,6 +414,8 @@ func (p *pipeRW) Read(b []byte) (int, error) {
 }
 
 func (p *pipeRW) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
 		return 0, io.ErrClosedPipe
 	}
@@ -418,11 +424,15 @@ func (p *pipeRW) Write(b []byte) (int, error) {
 }
 
 func (p *pipeRW) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.closed = true
 	return nil
 }
 
 func (p *pipeRW) Written() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.writeBuf.String()
 }
 
